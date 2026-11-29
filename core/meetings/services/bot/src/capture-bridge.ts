@@ -43,6 +43,7 @@ import type { BotPipeline } from './pipeline.js';
 import type { BotRecordingSink } from './recording.js';
 import type { TelemetrySink } from './ports.js';
 import type { RemoteAudioActivityTap } from './aloneness.js';
+import type { SpeakerEventsRecorder } from './speaker-events.js';
 import { createTtsPlayback } from './tts-playback.js';
 
 /** Float32 PCM → base64 of its little-endian bytes — the EXACT codec wire payload, so a stored
@@ -705,6 +706,8 @@ export async function startCaptureBridge(
   onChat?: (sender: string, text: string) => void,
   /** Active-phase silence signal. It remains unavailable until page capture reports ready. */
   activity?: RemoteAudioActivityTap,
+  /** gmeet: the speaking-glow timeline carried out on the terminal lifecycle event. */
+  speakerEvents?: SpeakerEventsRecorder,
 ): Promise<() => Promise<void>> {
   const mixed = isMixedLanePlatform(inv.platform);
   const perTrack = isPerTrackLanePlatform(inv.platform);   // Zoom: per-track through the per-channel lane
@@ -786,6 +789,9 @@ export async function startCaptureBridge(
   });
   await page.exposeFunction('__vexaNamedAudioData', onNamedAudio).catch(() => { /* optional */ });
   await page.exposeFunction('__vexaSpeakerHint', onSpeakerHint).catch(() => { /* optional */ });
+  await page.exposeFunction('__vexaGmeetSpeaking', (name: string, isEnd: boolean, tMs: number): void => {
+    speakerEvents?.speaking(name, isEnd, tMs);
+  }).catch(() => { /* optional */ });
   await page.exposeFunction('__vexaTeamsCaption', onTeamsCaption).catch(() => { /* optional */ });
   await page.exposeFunction('__vexaCsrc', onCsrc).catch(() => { /* optional */ });
   await page.exposeFunction('__vexaObservation', onObservation).catch(() => { /* optional */ });
@@ -1278,7 +1284,10 @@ export async function startCaptureBridge(
     // gmeet lane: per-channel capture + glow attribution (the SAME module the extension runs).
     if (w.VexaBrowserUtils?.createGmeetCapture && !w.__vexaGmeetCapture) {
       w.__vexaGmeetSpeakers = w.__vexaGmeetSpeakers
-        ?? w.VexaBrowserUtils.createGmeetSpeakers?.({ log: (m: string) => w.logBot?.('[PerSpeaker] ' + m) });
+        ?? w.VexaBrowserUtils.createGmeetSpeakers?.({
+          log: (m: string) => w.logBot?.('[PerSpeaker] ' + m),
+          onSpeaking: (name: string, isEnd: boolean) => { void w.__vexaGmeetSpeaking?.(name, isEnd, Date.now())?.catch?.(() => {}); },
+        });
       w.__vexaGmeetCapture = w.VexaBrowserUtils.createGmeetCapture({
         log: (m: string) => w.logBot?.('[PerSpeaker] ' + m),
         onAudio: (index: number, pcm: Float32Array) => {
@@ -1381,7 +1390,11 @@ export async function restartMixedCapture(page: Page): Promise<boolean> {
  * stop) is the COMPLETED signal. Started post-admission (on the live meeting page, where the
  * participant <audio> elements exist), exactly like the capture bridge.
  */
-export async function startRecording(page: Page, inv: Invocation, recording: BotRecordingSink): Promise<() => Promise<void>> {
+export async function startRecording(
+  page: Page, inv: Invocation, recording: BotRecordingSink,
+  /** The recording's start instant (epoch ms, MediaRecorder onstart) — the speaker timeline's zero. */
+  onRecordingStarted?: (tMs: number) => void,
+): Promise<() => Promise<void>> {
   const key = `${inv.platform}/${inv.nativeMeetingId ?? inv.connectionId ?? 'session'}`;
   // Recording part interval (ms): the MediaRecorder timeslice = the durable-upload granularity.
   // Env-overridable (VEXA_RECORDING_TIMESLICE_MS) so a live multi-part run can shrink it to land
@@ -1399,6 +1412,9 @@ export async function startRecording(page: Page, inv: Invocation, recording: Bot
     const format: RecordingMasterFormat = /wav/i.test(mimeType) ? 'wav' : 'webm';
     recording.chunk(key, chunkSeq, isFinal, format, bytes);
   }).catch((e: Error) => { if (!String(e.message).includes('already registered')) throw e; });
+  await page.exposeFunction('__vexaRecordingStarted', (tMs: number): void => {
+    try { onRecordingStarted?.(tMs); } catch { /* the timeline anchor must never disturb the recording */ }
+  }).catch(() => { /* optional */ });
 
   // Page-side: start the generic recording tap (finds + combines the page audio elements).
   await page.evaluate(async (timesliceMs) => {
@@ -1410,6 +1426,7 @@ export async function startRecording(page: Page, inv: Invocation, recording: Bot
           try { await w.__vexaRecordingChunk(c.base64, c.chunkSeq, c.isFinal, c.mimeType); return true; }
           catch { return false; }
         },
+        onStarted: () => { void w.__vexaRecordingStarted?.(Date.now())?.catch?.(() => {}); },
       });
       await w.__vexaRecordingTap.start();
     }

@@ -35,6 +35,7 @@ import { createBotRecordingSink } from './recording.js';
 import { createCaptureSignalRecorder, startBotLogSidecar, wrapTranscribeWithTap, wrapTranscriptWithSnapshot, type CaptureSignalRecorder } from './telemetry.js';
 import { uploadSignalTapes } from './signal-upload.js';
 import { createSttFaultReporter } from './stt-faults.js';
+import { createSpeakerEventsRecorder } from './speaker-events.js';
 import { launchBrowser, startCaptureBridge, startRecording, restartMixedCapture, createSpeakController, type BrowserSession, type SpeakController } from './capture-bridge.js';
 import { createRemoteAudioActivityTap, createSilenceAlonenessSource, resolveAloneSilenceWindowMs } from './aloneness.js';
 import { installSignalHandlers } from './signals.js';
@@ -216,6 +217,9 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
   // Counts STT failures across the meeting so the terminal lifecycle event can carry WHY a
   // transcript is short or empty, instead of leaving it indistinguishable from a silent room.
   const sttFaults = createSttFaultReporter();
+  // gmeet only: the speaking-glow timeline (recording-relative) rides the terminal event too. The
+  // other lanes never feed it, so they must not report an empty timeline that reads as "nobody spoke".
+  const speakerEvents = inv.platform === 'google_meet' ? createSpeakerEventsRecorder({ selfName: inv.botName }) : undefined;
   const speakerStreamConfig = speakerStreamConfigFromEnv(env);
   const remoteAudioActivity = createRemoteAudioActivityTap();
   const aloneSilenceWindowMs = resolveAloneSilenceWindowMs(inv.automaticLeave?.everyoneLeftTimeout, env);
@@ -287,8 +291,8 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
     // each failure surfaces LOUD via onFault (console with a full-fidelity serr(e)) instead of
     // throwing into the orchestrator's leave-on-fail backstop (which would hang the bot up).
     pipeline = createLivePipeline({
-      startCapture: () => startCaptureBridge(sess.page, inv, bp, signalRecorder?.sink, publishChat, remoteAudioActivity),   // on the live meeting page
-      startRecording: rec ? () => startRecording(sess.page, inv, rec) : undefined,          // MediaRecorder → recording.v1
+      startCapture: () => startCaptureBridge(sess.page, inv, bp, signalRecorder?.sink, publishChat, remoteAudioActivity, speakerEvents),   // on the live meeting page
+      startRecording: rec ? () => startRecording(sess.page, inv, rec, (t) => speakerEvents?.recordingStarted(t)) : undefined,          // MediaRecorder → recording.v1
       engine: bp,
       onFault: (stage, e) => {
         console.error(`[bot] live-pipeline: ${stage} failed (non-fatal, bot stays seated): ${serr(e)}`);
@@ -319,7 +323,12 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
     aloneness,
     recording: recording as RecordingSink | undefined,
     reachability,
-    degraded: () => sttFaults.report(),
+    degraded: () => {
+      // A timeline fault must never cost the STT report (or the terminal emit): log and drop it.
+      let timeline: Record<string, unknown> | undefined;
+      try { timeline = speakerEvents?.report(); } catch (e) { console.error(`[bot] speaker_events dropped: ${String(e)}`); }
+      return { ...sttFaults.report(), ...timeline };
+    },
   });
 
   // Disposability (P7): a termination signal ends the active phase gracefully (leave → flush →

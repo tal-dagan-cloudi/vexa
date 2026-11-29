@@ -21,6 +21,9 @@ from typing import Any, Dict, List, Optional
 # Cap forensics so a runaway ring-buffer can't bloat meeting.data (parent callbacks.py caps
 # bot_logs at 50 KiB, trimming the OLDEST lines first). 50 * 1024 bytes.
 _BOT_LOGS_BYTE_BUDGET = 50 * 1024
+# shortcut: speaker_events is capped by COUNT (the bot sends <=5,000), not bytes; byte-budget it like
+# bot_logs if a producer ever sends long names.
+_SPEAKER_EVENTS_CAP = 5000
 
 
 class BotStatus(str, Enum):
@@ -290,6 +293,9 @@ class MeetingRecord:
     #: What degraded the meeting without ending it — today the STT backend refusing chunks
     #: (kinds + counts + the backend's own detail), reported by the bot on the terminal event.
     stt_fault: Optional[Dict[str, Any]] = None
+    #: The gmeet speaking-glow timeline (`[{name, start_ms, end_ms}]`, ms from the recording's first
+    #: sample), reported by the bot on the terminal event. Detail-only: the list view drops it.
+    speaker_events: Optional[List[Any]] = None
     #: WHY a pre-active run never reached the meeting (#1059/#1058) — the typed
     #: `join_evidence.JoinFailureReason` plus the stage, the stage timings, and the platform's own
     #: signal. Set on a `failed` terminal only; see `data` below for how it lands in the JSONB.
@@ -350,6 +356,8 @@ class MeetingRecord:
             d["stop_requested"] = True
         if self.stt_fault is not None:
             d["stt_fault"] = dict(self.stt_fault)
+        if self.speaker_events is not None:
+            d["speaker_events"] = list(self.speaker_events)
         return d
 
 
@@ -588,6 +596,9 @@ class LifecycleSink:
             # lifecycle.v1 (additionalProperties: true), same as infra_fault.
             if event.get("stt_fault"):
                 rec.stt_fault = dict(event["stt_fault"])
+            # The bot caps this at 5,000; the slice re-applies that bound at the trust boundary.
+            if isinstance(event.get("speaker_events"), list):
+                rec.speaker_events = list(event["speaker_events"])[:_SPEAKER_EVENTS_CAP]
 
         rec.status = to
         rec.history.append(to)

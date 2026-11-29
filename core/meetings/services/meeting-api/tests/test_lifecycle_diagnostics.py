@@ -254,3 +254,41 @@ def test_healthy_meeting_carries_no_stt_fault():
         "completion_reason": "stopped",
     })[-1]
     assert "stt_fault" not in final["data"]
+
+
+# ── speaker_events: the gmeet speaking-glow timeline rides the terminal event into meeting.data ──
+
+_SPEAKER_EVENTS = [
+    {"name": "Alice", "start_ms": 1000, "end_ms": 3000},
+    {"name": "Bob", "start_ms": 1500, "end_ms": 7000},
+]
+
+
+@pytest.mark.parametrize("terminal", [
+    {"connection_id": "sess-uid", "status": "completed", "exit_code": 0, "completion_reason": "stopped"},
+    {"connection_id": "sess-uid", "status": "failed", "exit_code": 1, "completion_reason": "join_failure",
+     "failure_stage": "active", "reason": "pipeline start failed"},
+])
+def test_terminal_speaker_events_land_in_meeting_data(terminal):
+    event = {**terminal, "speaker_events": _SPEAKER_EVENTS}
+    conforms(event, "LifecycleEvent")
+    client, app, deliveries = _client()
+    final = _drive(client, JOINING, ACTIVE, event)[-1]
+    assert final["data"]["speaker_events"] == _SPEAKER_EVENTS
+
+
+def test_speaker_events_absent_unless_sent_and_capped():
+    client, app, deliveries = _client()
+    final = _drive(client, JOINING, ACTIVE, {
+        "connection_id": "sess-uid", "status": "completed", "exit_code": 0, "completion_reason": "stopped",
+    })[-1]
+    assert "speaker_events" not in final["data"]
+
+    client, app, deliveries = _client()
+    many = [{"name": "A", "start_ms": i, "end_ms": i + 1} for i in range(6000)]
+    final = _drive(client, JOINING, ACTIVE, {
+        "connection_id": "sess-uid", "status": "completed", "exit_code": 0, "completion_reason": "stopped",
+        "speaker_events": many,
+    })[-1]
+    assert len(final["data"]["speaker_events"]) == 5000
+    assert final["data"]["speaker_events"][0] == many[0]
