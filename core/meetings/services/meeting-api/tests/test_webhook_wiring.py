@@ -355,3 +355,44 @@ def _json_dumps(rec):
     import json as _json
 
     return _json.dumps(rec)
+
+
+# ── speaker_events: owner-only — never in a webhook or the in-process envelope logs ─────────────
+
+def test_speaker_events_never_ship_in_webhooks_but_reach_the_owners_get(goldens):
+    from meeting_api.collector.fakes import InMemoryTranscriptStore
+    from meeting_api.lifecycle.stop_router import InMemoryCommandPublisher
+
+    timeline = [{"name": "Alice", "start_ms": 1000, "end_ms": 3000}]
+    repo, sink = InMemoryMeetingRepo(), _CaptureSink()
+    m = _seed(repo, session_uid="sess-uid", data={
+        "webhook_url": "https://hook.example/x", "webhook_secret": "s3cr3t",
+        "webhook_events": dict(_ALL_EVENTS),
+    })
+    app = create_app(meeting_repo=repo, webhook_sink=sink)
+    client = TestClient(app)
+    _post(client, goldens["joining"])
+    _post(client, goldens["active"])
+    _post(client, {"connection_id": "sess-uid", "status": "completed", "exit_code": 0,
+                   "completion_reason": "stopped", "speaker_events": timeline})
+
+    # persisted on the meeting row…
+    row = asyncio.run(repo.get_meeting(m["id"]))
+    assert row["data"]["speaker_events"] == timeline
+    # …but in no delivered envelope (status_change AND typed) and no in-process envelope log.
+    kinds = {c["event_type"] for c in sink.calls}
+    assert {"meeting.status_change", "meeting.completed"} <= kinds
+    for env in [c["envelope"] for c in sink.calls] + list(app.state.status_change_webhooks) \
+            + list(app.state.typed_webhooks):
+        assert "speaker_events" not in env["data"]["meeting"]["data"], env["event_type"]
+
+    # The owner's GET /meetings/{id} returns it (the response edge does not read the webhook list).
+    store = InMemoryTranscriptStore()
+    mid = store.seed_meeting(user_id=1, platform="google_meet", native_meeting_id="m1",
+                             status="completed", data=dict(row["data"]))
+    get = TestClient(create_app(transcript_store=store, meeting_repo=InMemoryMeetingRepo(),
+                                runtime=FakeRuntimeClient(),
+                                command_publisher=InMemoryCommandPublisher()))
+    r = get.get(f"/meetings/{mid}", headers={"x-user-id": "1"})
+    assert r.status_code == 200, r.text
+    assert r.json()["data"]["speaker_events"] == timeline

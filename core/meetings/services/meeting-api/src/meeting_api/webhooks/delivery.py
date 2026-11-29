@@ -39,6 +39,9 @@ _INTERNAL_DATA_KEYS = frozenset({
     # Internal rating input. Consumers receive only the privacy-safe, frozen
     # `service_provenance` projection assembled at terminal finalization.
     "transcription_provider",
+    # The meeting's speaker timeline (guest display names + times): owner-only, read from
+    # GET /meetings/{id}. Never shipped to a webhook receiver.
+    "speaker_events",
 })
 
 

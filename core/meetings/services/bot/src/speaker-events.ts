@@ -27,28 +27,38 @@ export interface SpeakerEventsRecorder {
   report(nowMs?: number): { speaker_events: SpeakerInterval[] } | undefined;
 }
 
-// shortcut: hard cap of 5,000 intervals, later ones dropped (keeps the callback bounded); raise it or
-// merge glow flicker into longer turns if real meetings start hitting it.
+// shortcut: hard cap of 5,000 intervals, later ones dropped (keeps the callback bounded); raise it if
+// real meetings still hit it after the flicker merge below.
 export const SPEAKER_EVENTS_CAP = 5000;
+/** A same-name restart within this gap of that name's last end continues the previous interval:
+ *  Meet's glow flickers between words, and without the merge the cap is spent in minutes. */
+export const SPEAKER_MERGE_GAP_MS = 1000;
+// Display names are chosen by guests: control/format characters (bidi overrides, zero-width, NUL)
+// never reach the stored timeline.
+const UNSAFE_NAME = /[\p{Cc}\p{Cf}]/u;
 
 export function createSpeakerEventsRecorder(opts: { selfName?: string; cap?: number } = {}): SpeakerEventsRecorder {
   const cap = opts.cap ?? SPEAKER_EVENTS_CAP;
-  const closed: { name: string; start: number; end: number }[] = [];
-  const open = new Map<string, number>();   // name → epoch start
+  // Every interval in arrival order; `end` is undefined while the name is still lit.
+  const intervals: { name: string; start: number; end?: number }[] = [];
+  const last = new Map<string, { name: string; start: number; end?: number }>();   // name → its latest interval
   let anchor: number | undefined;
-
-  const room = (): boolean => closed.length + open.size < cap;
 
   return {
     speaking(name, isEnd, tMs) {
       try {
-        if (!name || name === opts.selfName || !Number.isFinite(tMs)) return;
-        const start = open.get(name);
+        if (typeof name !== 'string' || !name.trim() || UNSAFE_NAME.test(name)) return;
+        if (name === opts.selfName || !Number.isFinite(tMs)) return;
+        const prev = last.get(name);
         if (!isEnd) {
-          if (start === undefined && room()) open.set(name, tMs);
-        } else if (start !== undefined) {
-          open.delete(name);
-          closed.push({ name, start, end: Math.max(start, tMs) });
+          if (prev && prev.end === undefined) return;                                   // already lit
+          if (prev && tMs - (prev.end as number) <= SPEAKER_MERGE_GAP_MS) { prev.end = undefined; return; }
+          if (intervals.length >= cap) return;
+          const next = { name, start: tMs };
+          intervals.push(next);
+          last.set(name, next);
+        } else if (prev && prev.end === undefined) {
+          prev.end = Math.max(prev.start, tMs);
         }
       } catch { /* a timeline must never disturb the meeting */ }
     },
@@ -58,8 +68,8 @@ export function createSpeakerEventsRecorder(opts: { selfName?: string; cap?: num
     report(nowMs = Date.now()) {
       if (anchor === undefined) return undefined;
       const a = anchor;
-      const all = [...closed, ...[...open].map(([name, start]) => ({ name, start, end: Math.max(start, nowMs) }))];
-      const speaker_events = all
+      const speaker_events = intervals
+        .map((i) => ({ name: i.name, start: i.start, end: i.end ?? Math.max(i.start, nowMs) }))
         .filter((i) => i.end > a)                       // ended before the recording began: not in it
         .map((i) => ({ name: i.name, start_ms: Math.max(0, i.start - a), end_ms: i.end - a }))
         .sort((x, y) => x.start_ms - y.start_ms);

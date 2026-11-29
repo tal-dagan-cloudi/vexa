@@ -28,6 +28,7 @@ import jsonschema
 from referencing import Registry, Resource
 
 from .machine import BotStatus, StatusChange
+from ..webhooks.delivery import clean_meeting_data
 
 WEBHOOK_API_VERSION = "2026-03-01"
 
@@ -127,7 +128,7 @@ def _minimal_meeting_projection(change: StatusChange) -> Dict[str, Any]:
         "failure_stage": (
             rec.failure_stage.value if rec.failure_stage is not None else None
         ),
-        "data": rec.data,
+        "data": clean_meeting_data(rec.data),
     }
 
 
